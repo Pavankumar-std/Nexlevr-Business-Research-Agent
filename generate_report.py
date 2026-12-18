@@ -2,31 +2,72 @@
 from litellm import completion
 from research_tools import collect_company_research, extract_webpage
 
+from guardrails import (
+    check_step_limit,
+    check_allowed_tool,
+    check_model_allowed,
+    request_human_approval
+)
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
 company = "Zomato"
 
-# Official fallback source
-official_url = "https://www.eternal.com/our-businesses/zomato/"
+MODEL = "ollama_chat/qwen2.5:7b"
+API_BASE = "http://127.0.0.1:11434"
 
-print("\nCollecting research sources...")
+OFFICIAL_URL = "https://www.eternal.com/our-businesses/zomato/"
+
+OUTPUT_FILE = "zomato_business_report.md"
+
+print("\n========================================")
+print(" NEXLEVR GUARDED BUSINESS RESEARCH AGENT")
+print("========================================")
+
+
+# ==========================================
+# GUARDRAIL 1: STEP LIMIT
+# GUARDRAIL 2: ALLOWED TOOLS
+# ==========================================
+
+print("\n[1] Collecting research sources...")
+
+check_allowed_tool("collect_company_research")
+check_step_limit()
 
 sources = collect_company_research(company)
 
-# Use official webpage if search returns no sources
+# Official source fallback if search returns nothing.
 if not sources:
-    print("\nSearch returned no results. Using official fallback source.")
+    print("Search returned no results. Using official source.")
 
     sources = [{
         "title": "Zomato - Official Eternal Website",
-        "url": official_url,
+        "url": OFFICIAL_URL,
         "domain": "www.eternal.com"
     }]
 
+# Keep three sources so one step remains available
+# for the official fallback if extraction fails.
+sources = sources[:3]
+
 research_data = ""
 source_list = []
+source_number = 0
 
-for index, source in enumerate(sources, start=1):
 
-    print(f"\nReading source {index}: {source['title']}")
+# ==========================================
+# WEBPAGE EXTRACTION
+# ==========================================
+
+for source in sources:
+
+    print(f"\nReading source: {source['title']}")
+
+    check_allowed_tool("extract_webpage")
+    check_step_limit()
 
     content = extract_webpage(source["url"])
 
@@ -34,8 +75,10 @@ for index, source in enumerate(sources, start=1):
         print("Could not retrieve this source.")
         continue
 
+    source_number += 1
+
     research_data += f"""
-SOURCE {index}
+SOURCE {source_number}
 Title: {source['title']}
 URL: {source['url']}
 Content:
@@ -43,41 +86,61 @@ Content:
 """
 
     source_list.append(
-        f"{index}. [{source['title']}]({source['url']})"
+        f"{source_number}. [{source['title']}]({source['url']})"
     )
 
-# If search results could not be extracted, try official page
+
+# ==========================================
+# OFFICIAL FALLBACK
+# ==========================================
+
 if not research_data.strip():
 
     print("\nTrying official fallback webpage...")
 
-    content = extract_webpage(official_url)
+    check_allowed_tool("extract_webpage")
+    check_step_limit()
+
+    content = extract_webpage(OFFICIAL_URL)
 
     if not content.startswith("UNVERIFIED:") and content.strip():
 
         research_data = f"""
 SOURCE 1
 Title: Zomato - Official Eternal Website
-URL: {official_url}
+URL: {OFFICIAL_URL}
 Content:
 {content[:3000]}
 """
 
         source_list = [
-            f"1. [Zomato - Official Eternal Website]({official_url})"
+            f"1. [Zomato - Official Eternal Website]({OFFICIAL_URL})"
         ]
 
 if not research_data.strip():
-    print("\nNo usable research content found.")
+    print("No usable research content found.")
     raise SystemExit
 
+
+# ==========================================
+# GUARDRAIL 3: COST RESTRICTION
+# ==========================================
+
+print("\n[2] Checking AI model and cost restrictions...")
+
+check_model_allowed(MODEL, API_BASE)
+
+
+# ==========================================
+# AI REPORT GENERATION
+# ==========================================
 
 prompt = f"""
 You are a professional business research analyst.
 
-Prepare a one-page business research report about {company}.
+Prepare a concise business research report about {company}.
 
-Use ONLY the information explicitly stated in the supplied research.
+Use ONLY information explicitly stated in the supplied research.
 
 Include these sections:
 
@@ -85,26 +148,85 @@ Include these sections:
 2. Products and Services
 3. Target Customers
 4. Online Presence
-5. Three Practical Growth Ideas
+5. Three Practical Growth Ideas (Recommendations)
 6. Facts That Could Not Be Verified
 
 STRICT ACCURACY RULES:
 
-- Do not use outside knowledge or assumptions.
-- Do not invent company history, statistics, financial figures,
-  customer numbers, or business activities.
-- Every factual statement must include its source reference,
-  such as [Source 1].
-- Do not claim social media activity unless the source confirms it.
-- Do not claim international expansion plans unless verified.
-- Do not confuse recommendations with existing company activities.
-- Growth ideas must be clearly labelled as recommendations.
-- If customer demographics are not specified, say
-  "Specific customer demographics not verified."
-- If information is missing, clearly mention it.
-- Do not generate placeholder URLs.
-- Keep the report concise and professional.
+- Use ONLY facts explicitly stated in the supplied research.
+- Never use general knowledge or assumptions.
+- Treat the supplied research as the only source of truth.
+- Do not use facts remembered from your training data.
+- Do not invent statistics, dates, services, or company activities.
+- If a statistic or claim is not explicitly present in the research, exclude it.
+- Clearly distinguish Zomato from other Eternal group businesses.
+- Do not mix Blinkit, District, or Hyperpure with Zomato services.
+- Do not invent customer counts or restaurant numbers.
+- Do not use unsupported financial figures.
+- Cite factual claims using the exact source number, such as [Source 1].
+- Every source number must match a SOURCE number in the supplied research.
+- Never write [Source N] or invent a source number.
+- If a claim has no supporting source, exclude it.
+- Growth recommendations do not need citations.
+- Label all suggestions as Recommendations.
+- Put unavailable information under Facts That Could Not Be Verified.
+- Keep the report concise, clear, and professional.
 
 RESEARCH SOURCES:
+
 {research_data}
 """
+
+print("\n[3] Generating report using local Qwen model...")
+
+response = completion(
+    model=MODEL,
+    messages=[
+        {"role": "user", "content": prompt}
+    ],
+    api_base=API_BASE
+)
+
+report = response.choices[0].message.content
+
+if not report or not report.strip():
+    print("AI did not generate a report.")
+    raise SystemExit
+
+
+# ==========================================
+# ADD ACTUAL SOURCE LINKS
+# ==========================================
+
+report += "\n\n## Sources\n\n"
+report += "\n".join(source_list)
+
+print("\nReport generated successfully.")
+
+
+# ==========================================
+# GUARDRAIL 4: HUMAN APPROVAL
+# ==========================================
+
+approved = request_human_approval(
+    f"Save the generated {company} business report"
+)
+
+if not approved:
+    print("\nReport was not saved. Human approval required.")
+    raise SystemExit
+
+
+# ==========================================
+# SAVE REPORT AFTER APPROVAL
+# ==========================================
+
+with open(OUTPUT_FILE, "w", encoding="utf-8") as file:
+    file.write(report)
+
+print(f"\nReport saved successfully: {OUTPUT_FILE}")
+
+print("\n========================================")
+print(" GUARDED AGENT EXECUTION COMPLETED")
+print("========================================")
+
